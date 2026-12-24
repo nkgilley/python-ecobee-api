@@ -1,5 +1,6 @@
 """ Python Code for Communication with the Ecobee Thermostat """
 import base64
+import copy
 import datetime
 import hashlib
 import re
@@ -1168,7 +1169,7 @@ class Ecobee(object):
             raise ValueError("Either `sensor_names` or `ids` should be provided, not both.")
 
         assert self.thermostats is not None
-        programs: dict[str, Any] = self.thermostats[index]["program"]
+        programs: dict[str, Any] = copy.deepcopy(self.thermostats[index]["program"])
         # Remove currentClimateRef key.
         programs.pop("currentClimateRef", None)
 
@@ -1217,6 +1218,9 @@ class Ecobee(object):
 
         self._request_with_refresh(
             "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
+        self.thermostats[index]["program"]["climates"][climate_index]["sensors"] = (
+            sensor_list
         )
 
     def _request_with_refresh(

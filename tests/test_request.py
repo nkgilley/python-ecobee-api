@@ -135,3 +135,47 @@ def test_request_pin_returns_false_on_api_error(
     ecobee = Ecobee(config={ECOBEE_API_KEY: "bad-key"})
     assert ecobee.request_pin() is False
 
+
+def test_update_climate_sensors_does_not_mutate_cache_on_failure(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """Failed update_climate_sensors POST leaves cached program untouched."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    requests_mock.post(url, exc=requests.exceptions.ConnectTimeout("timed out"))
+
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+    ecobee.thermostats = [
+        {
+            "identifier": "12345",
+            "program": {
+                "currentClimateRef": "home",
+                "climates": [
+                    {
+                        "name": "Home",
+                        "sensors": [{"id": "ei:0:1", "name": "Thermostat"}],
+                    }
+                ],
+            },
+            "remoteSensors": [
+                {"id": "ei:0", "name": "Thermostat"},
+                {"id": "rs:100", "name": "Bedroom"},
+            ],
+        }
+    ]
+
+    with pytest.raises(EcobeeConnectionError):
+        ecobee.update_climate_sensors(0, "Home", sensor_ids=["rs:100"])
+
+    assert ecobee.thermostats[0]["program"]["currentClimateRef"] == "home"
+    assert ecobee.thermostats[0]["program"]["climates"][0]["sensors"] == [
+        {"id": "ei:0:1", "name": "Thermostat"}
+    ]
+
+    requests_mock.post(url, json={"status": {"code": 0}})
+    ecobee.update_climate_sensors(0, "Home", sensor_ids=["rs:100"])
+    assert ecobee.thermostats[0]["program"]["currentClimateRef"] == "home"
+    assert ecobee.thermostats[0]["program"]["climates"][0]["sensors"] == [
+        {"id": "rs:100:1", "name": "Bedroom"}
+    ]
+
+

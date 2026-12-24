@@ -106,7 +106,7 @@ class MfaChallenge:
     challenge_url: str
     state: str
     mfa_type: str
-    cookies: dict[str, str | None] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
     code_verifier: str = ""
 
 
@@ -450,7 +450,11 @@ class Ecobee(object):
                     challenge_url=landed_url,
                     state=_state_from_url(landed_url),
                     mfa_type="otp",
-                    cookies=session.cookies.get_dict(),
+                    cookies={
+                        k: v
+                        for k, v in session.cookies.get_dict().items()
+                        if v is not None
+                    },
                     code_verifier=verifier,
                 )
             )
@@ -460,7 +464,11 @@ class Ecobee(object):
                     challenge_url=landed_url,
                     state=_state_from_url(landed_url),
                     mfa_type="sms",
-                    cookies=session.cookies.get_dict(),
+                    cookies={
+                        k: v
+                        for k, v in session.cookies.get_dict().items()
+                        if v is not None
+                    },
                     code_verifier=verifier,
                 )
             )

@@ -4,12 +4,20 @@ import pytest
 import requests
 import requests_mock as rm_module
 
-from pyecobee import Ecobee
+from pyecobee import (
+    Ecobee,
+    EcobeeApiError,
+    EcobeeConnectionError,
+    ExpiredTokenError,
+    InvalidTokenError,
+)
 from pyecobee.const import (
     ECOBEE_ACCESS_TOKEN,
+    ECOBEE_API_KEY,
     ECOBEE_API_VERSION,
     ECOBEE_BASE_URL,
     ECOBEE_DEFAULT_TIMEOUT,
+    ECOBEE_ENDPOINT_AUTH,
     ECOBEE_ENDPOINT_THERMOSTAT,
 )
 
@@ -63,3 +71,67 @@ def test_request_reuses_injected_session(requests_mock: rm_module.Mocker) -> Non
         assert request.qs == {"format": ["json"]}
         assert request.json() == body
         assert request.timeout == ECOBEE_DEFAULT_TIMEOUT
+
+
+def test_request_raises_connection_error_on_timeout(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """Timeouts raise EcobeeConnectionError instead of returning None."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    requests_mock.get(url, exc=requests.exceptions.ConnectTimeout("timed out"))
+
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+    with pytest.raises(EcobeeConnectionError):
+        ecobee.get_thermostats()
+
+
+def test_request_raises_connection_error_on_network_failure(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """Connection errors raise EcobeeConnectionError."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    requests_mock.get(url, exc=requests.exceptions.ConnectionError("dns failed"))
+
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+    with pytest.raises(EcobeeConnectionError):
+        ecobee.get_thermostats()
+
+
+def test_request_raises_api_error_on_http_error(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """Non-auth HTTP errors raise EcobeeApiError."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    requests_mock.get(url, status_code=503, json={"status": {"code": 4, "message": "down"}})
+
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+    with pytest.raises(EcobeeApiError):
+        ecobee.get_thermostats()
+
+
+def test_request_raises_token_errors_on_status_codes(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """Ecobee 500 status code 14 raises ExpiredTokenError and 1/16 raise InvalidTokenError."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+
+    requests_mock.get(url, status_code=500, json={"status": {"code": 14}})
+    with pytest.raises(ExpiredTokenError):
+        ecobee._request("GET", ECOBEE_ENDPOINT_THERMOSTAT, "test")
+
+    requests_mock.get(url, status_code=500, json={"status": {"code": 16}})
+    with pytest.raises(InvalidTokenError):
+        ecobee._request("GET", ECOBEE_ENDPOINT_THERMOSTAT, "test")
+
+
+def test_request_pin_returns_false_on_api_error(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """request_pin continues to return False on HTTP/network errors."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_ENDPOINT_AUTH}"
+    requests_mock.get(url, status_code=500, json={"error": "server_error"})
+
+    ecobee = Ecobee(config={ECOBEE_API_KEY: "bad-key"})
+    assert ecobee.request_pin() is False
+

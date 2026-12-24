@@ -5,13 +5,13 @@ import hashlib
 import re
 import secrets
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import requests
 from requests.exceptions import HTTPError, RequestException, Timeout
 
 try:
-    import simplejson as json
+    import simplejson as json  # type: ignore[import-untyped]
 except ImportError:
     import json
 
@@ -43,9 +43,12 @@ from .const import (
     ECOBEE_WEB_SCOPE,
 )
 from .errors import (
+    EcobeeApiError,
     EcobeeAuthFailedError,
     EcobeeAuthMfaRequiredError,
     EcobeeAuthUnknownError,
+    EcobeeConnectionError,
+    EcobeeError,
     ExpiredTokenError,
     InvalidSensorError,
     InvalidTokenError,
@@ -103,7 +106,7 @@ class MfaChallenge:
     challenge_url: str
     state: str
     mfa_type: str
-    cookies: dict = field(default_factory=dict)
+    cookies: dict[str, str | None] = field(default_factory=dict)
     code_verifier: str = ""
 
 
@@ -112,24 +115,27 @@ class Ecobee(object):
 
     def __init__(
         self,
-        config_filename: str = None,
-        config: dict = None,
+        config_filename: str | None = None,
+        config: dict[str, Any] | None = None,
         *,
         session: Optional[requests.Session] = None,
-    ):
-        self._session = session if session is not None else requests.Session()
-        self.thermostats = None
-        self.config_filename = config_filename
-        self.config = config
-        self.api_key = None
-        self.pin = None
-        self.authorization_code = None
-        self.access_token = None
-        self.refresh_token = None
-        self.username = None
-        self.password = None
-        self.auth0_token = None
-        self.include_notifications = False
+    ) -> None:
+        self._session: requests.Session = (
+            session if session is not None else requests.Session()
+        )
+        self.thermostats: list[dict[str, Any]] | None = None
+        self.config_filename: str | None = config_filename
+        self.config: dict[str, Any] | None = config
+        self.api_key: str | None = None
+        self.pin: str | None = None
+        self.authorization_code: str | None = None
+        self.access_token: str | None = None
+        self.refresh_token: str | None = None
+        self.username: str | None = None
+        self.password: str | None = None
+        self.auth0_token: str | None = None
+        self.include_notifications: bool = False
+        self._file_based_config: bool = False
 
         if self.config_filename is None and self.config is None:
             _LOGGER.error("No ecobee credentials supplied, unable to continue")
@@ -157,8 +163,11 @@ class Ecobee(object):
 
     def read_config_from_file(self) -> None:
         """Reads config info from passed-in config filename."""
-        if self._file_based_config:
-            self.config = config_from_file(self.config_filename)
+        if self._file_based_config and self.config_filename is not None:
+            loaded = config_from_file(self.config_filename)
+            if not isinstance(loaded, dict):
+                return
+            self.config = loaded
             self.api_key = self.config[ECOBEE_API_KEY]
             if ECOBEE_ACCESS_TOKEN in self.config:
                 self.access_token = self.config[ECOBEE_ACCESS_TOKEN]
@@ -177,7 +186,7 @@ class Ecobee(object):
 
     def _write_config(self) -> None:
         """Writes API tokens to a file or self.config if self.file_based_config is False."""
-        config = dict()
+        config: dict[str, Any] = dict()
         config[ECOBEE_API_KEY] = self.api_key
         config[ECOBEE_ACCESS_TOKEN] = self.access_token
         config[ECOBEE_REFRESH_TOKEN] = self.refresh_token
@@ -186,7 +195,7 @@ class Ecobee(object):
         config[ECOBEE_AUTH0_TOKEN] = self.auth0_token
         config[ECOBEE_AUTHORIZATION_CODE] = self.authorization_code
         config[ECOBEE_OPTIONS_NOTIFICATIONS] = str(self.include_notifications)
-        if self._file_based_config:
+        if self._file_based_config and self.config_filename is not None:
             config_from_file(self.config_filename, config)
         else:
             self.config = config
@@ -200,15 +209,14 @@ class Ecobee(object):
         }
         log_msg_action = "request pin"
 
-        response = self._request(
-            "GET",
-            ECOBEE_ENDPOINT_AUTH,
-            log_msg_action,
-            params=params,
-            auth_request=True,
-        )
-
         try:
+            response = self._request(
+                "GET",
+                ECOBEE_ENDPOINT_AUTH,
+                log_msg_action,
+                params=params,
+                auth_request=True,
+            )
             self.authorization_code = response["code"]
             self.pin = response["ecobeePin"]
             _LOGGER.debug(
@@ -218,7 +226,7 @@ class Ecobee(object):
                 f"After authorizing, call request_tokens method."
             )
             return True
-        except (KeyError, TypeError) as err:
+        except (EcobeeApiError, EcobeeConnectionError, KeyError, TypeError) as err:
             _LOGGER.debug(f"Error obtaining PIN code from ecobee: {err}")
             return False
 
@@ -234,15 +242,14 @@ class Ecobee(object):
         }
         log_msg_action = "request tokens"
 
-        response = self._request(
-            "POST",
-            ECOBEE_ENDPOINT_TOKEN,
-            log_msg_action,
-            params=params,
-            auth_request=True,
-        )
-
         try:
+            response = self._request(
+                "POST",
+                ECOBEE_ENDPOINT_TOKEN,
+                log_msg_action,
+                params=params,
+                auth_request=True,
+            )
             self.access_token = response["access_token"]
             self.refresh_token = response["refresh_token"]
             self._write_config()
@@ -250,7 +257,7 @@ class Ecobee(object):
             _LOGGER.debug(f"Obtained tokens from ecobee: access {self.access_token}, "
                           f"refresh {self.refresh_token}")
             return True
-        except (KeyError, TypeError) as err:
+        except (EcobeeApiError, EcobeeConnectionError, KeyError, TypeError) as err:
             _LOGGER.debug(f"Error obtaining tokens from ecobee: {err}")
             return False
 
@@ -340,7 +347,9 @@ class Ecobee(object):
         # and then either to /u/mfa-otp-challenge or to the authCallback).
         landed_url = self._resolve_post_login_redirect(session, resp)
         self._handle_post_password_response(landed_url, verifier, session)
-        return self._exchange_code_for_tokens(_code_from_url(landed_url), verifier)
+        code = _code_from_url(landed_url)
+        assert code is not None
+        return self._exchange_code_for_tokens(code, verifier)
 
     def _resolve_post_login_redirect(
         self, session: "requests.Session", resp: "requests.Response"
@@ -595,19 +604,19 @@ class Ecobee(object):
                 "refresh_token": self.refresh_token,
                 "client_id": self.api_key,
             }
-            response = self._request(
-                "POST",
-                ECOBEE_ENDPOINT_TOKEN,
-                "refresh tokens",
-                params=params,
-                auth_request=True,
-            )
             try:
+                response = self._request(
+                    "POST",
+                    ECOBEE_ENDPOINT_TOKEN,
+                    "refresh tokens",
+                    params=params,
+                    auth_request=True,
+                )
                 self.access_token = response["access_token"]
                 self.refresh_token = response["refresh_token"]
                 self._write_config()
                 return True
-            except (KeyError, TypeError) as err:
+            except (EcobeeApiError, EcobeeConnectionError, KeyError, TypeError) as err:
                 _LOGGER.debug(f"Error refreshing tokens from ecobee: {err}")
                 return False
 
@@ -623,7 +632,7 @@ class Ecobee(object):
 
     def get_thermostats(self) -> bool:
         """Gets a json-list of thermostats from ecobee and caches in self.thermostats."""
-        param_string = {
+        param_string: dict[str, dict[str, Any]] = {
             "selection": {
                 "selectionType": "registered",
                 "includeRuntime": "true",
@@ -652,17 +661,30 @@ class Ecobee(object):
         except (KeyError, TypeError):
             return False
 
-    def get_thermostat(self, index: int) -> str:
+    def _get_thermostat_id(self, index: int) -> str:
+        """Return the identifier of the thermostat at index."""
+        assert self.thermostats is not None
+        identifier: str = self.thermostats[index]["identifier"]
+        return identifier
+
+    def get_thermostat(self, index: int) -> dict[str, Any]:
         """Returns a single thermostat based on list index of self.thermostats."""
+        assert self.thermostats is not None
         return self.thermostats[index]
 
-    def get_remote_sensors(self, index: int) -> str:
+    def get_remote_sensors(self, index: int) -> list[dict[str, Any]]:
         """Returns remote sensors from a thermostat based on list index of self.thermostats."""
-        return self.thermostats[index]["remoteSensors"]
+        assert self.thermostats is not None
+        sensors: list[dict[str, Any]] = self.thermostats[index]["remoteSensors"]
+        return sensors
 
-    def get_equipment_notifications(self, index: int) -> str:
+    def get_equipment_notifications(self, index: int) -> list[dict[str, Any]]:
         """Returns equipment notifications from a thermostat based on list index of self.thermostats."""
-        return self.thermostats[index]["notificationSettings"]["equipment"]
+        assert self.thermostats is not None
+        notifications: list[dict[str, Any]] = self.thermostats[index][
+            "notificationSettings"
+        ]["equipment"]
+        return notifications
 
     def update(self) -> bool:
         """Gets new thermostat data from ecobee; wrapper for get_thermostats."""
@@ -673,43 +695,37 @@ class Ecobee(object):
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"hvacMode": hvac_mode}},
         }
         log_msg_action = "set HVAC mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_fan_min_on_time(self, index: int, fan_min_on_time: int) -> None:
         """Sets the minimum time, in minutes, to run the fan each hour (1 to 60)."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"fanMinOnTime": fan_min_on_time}},
         }
         log_msg_action = "set fan minimum on time"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_fan_mode(
         self,
         index: int,
         fan_mode: str,
         hold_type: str,
-        **optional_arg,
+        **optional_arg: Any,
     ) -> None:
         """
         Sets the fan mode (auto, minontime, on).
@@ -718,18 +734,19 @@ class Ecobee(object):
                 coolHoldTemp
                 heatHoldTemp
         """
-        body = {
+        params: dict[str, Any] = {
+            "holdType": hold_type,
+            "fan": fan_mode,
+        }
+        body: dict[str, Any] = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [
                 {
                     "type": "setHold",
-                    "params": {
-                        "holdType": hold_type,
-                        "fan": fan_mode,
-                    },
+                    "params": params,
                 }
             ],
         }
@@ -738,20 +755,17 @@ class Ecobee(object):
         if "holdHours" in optional_arg:
             # Required if and only if hold_type == holdHours
             if hold_type == "holdHours":
-                body["functions"][0]["params"]["holdHours"] = int(optional_arg["holdHours"])
+                params["holdHours"] = int(optional_arg["holdHours"])
         if "coolHoldTemp" in optional_arg:
-            body["functions"][0]["params"]["coolHoldTemp"] = int(optional_arg["coolHoldTemp"]) * 10
+            params["coolHoldTemp"] = int(optional_arg["coolHoldTemp"]) * 10
         if "heatHoldTemp" in optional_arg:
-            body["functions"][0]["params"]["heatHoldTemp"] = int(optional_arg["heatHoldTemp"]) * 10
+            params["heatHoldTemp"] = int(optional_arg["heatHoldTemp"]) * 10
 
         log_msg_action = "set fan mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_hold_temp(
         self,
@@ -759,81 +773,68 @@ class Ecobee(object):
         cool_temp: float,
         heat_temp: float,
         hold_type: str = "nextTransition",
-        hold_hours: str = "2",
+        hold_hours: str | int = "2",
     ) -> None:
         """Sets a hold temperature."""
+        hold_params: dict[str, Any] = {
+            "holdType": hold_type,
+            "coolHoldTemp": int(cool_temp * 10),
+            "heatHoldTemp": int(heat_temp * 10),
+        }
         if hold_type == "holdHours":
-            body = {
-                "selection": {
-                    "selectionType": "thermostats",
-                    "selectionMatch": self.thermostats[index]["identifier"],
-                },
-                "functions": [
-                    {
-                        "type": "setHold",
-                        "params": {
-                            "holdType": hold_type,
-                            "coolHoldTemp": int(cool_temp * 10),
-                            "heatHoldTemp": int(heat_temp * 10),
-                            "holdHours": hold_hours,
-                        },
-                    }
-                ],
-            }
-        else:
-            body = {
-                "selection": {
-                    "selectionType": "thermostats",
-                    "selectionMatch": self.thermostats[index]["identifier"],
-                },
-                "functions": [
-                    {
-                        "type": "setHold",
-                        "params": {
-                            "holdType": hold_type,
-                            "coolHoldTemp": int(cool_temp * 10),
-                            "heatHoldTemp": int(heat_temp * 10),
-                        },
-                    }
-                ],
-            }
-        log_msg_action = "set hold temp"
+            hold_params["holdHours"] = hold_hours
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
-
-    def set_climate_hold(
-        self, index: int, climate: str, hold_type: str = "nextTransition", hold_hours: int = None
-    ) -> None:
-        """Sets a climate hold (away, home, sleep)."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [
                 {
                     "type": "setHold",
-                    "params": {"holdType": hold_type, "holdClimateRef": climate, "holdHours": hold_hours},
+                    "params": hold_params,
+                }
+            ],
+        }
+        log_msg_action = "set hold temp"
+
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
+
+    def set_climate_hold(
+        self,
+        index: int,
+        climate: str,
+        hold_type: str = "nextTransition",
+        hold_hours: int | None = None,
+    ) -> None:
+        """Sets a climate hold (away, home, sleep)."""
+        hold_params: dict[str, Any] = {
+            "holdType": hold_type,
+            "holdClimateRef": climate,
+        }
+        if hold_type == "holdHours":
+            hold_params["holdHours"] = hold_hours
+
+        body = {
+            "selection": {
+                "selectionType": "thermostats",
+                "selectionMatch": self._get_thermostat_id(index),
+            },
+            "functions": [
+                {
+                    "type": "setHold",
+                    "params": hold_params,
                 }
             ],
         }
 
-        if hold_type != "holdHours":
-            del body["functions"][0]["params"]["holdHours"]
-
         log_msg_action = "set climate hold"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def create_vacation(
         self,
@@ -841,18 +842,18 @@ class Ecobee(object):
         vacation_name: str,
         cool_temp: float,
         heat_temp: float,
-        start_date: str = None,
-        start_time: str = None,
-        end_date: str = None,
-        end_time: str = None,
+        start_date: str | None = None,
+        start_time: str | None = None,
+        end_date: str | None = None,
+        end_time: str | None = None,
         fan_mode: str = "auto",
-        fan_min_on_time: str = "0",
+        fan_min_on_time: str | int = "0",
     ) -> None:
         """Creates a vacation."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [
                 {
@@ -873,37 +874,31 @@ class Ecobee(object):
         }
         log_msg_action = "create a vacation"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def delete_vacation(self, index: int, vacation: str) -> None:
         """Deletes a vacation."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [{"type": "deleteVacation", "params": {"name": vacation}}],
         }
         log_msg_action = "delete a vacation"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def resume_program(self, index: int, resume_all: bool = False) -> None:
         """Resumes the currently scheduled program."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [
                 {"type": "resumeProgram", "params": {"resumeAll": resume_all}}
@@ -911,14 +906,11 @@ class Ecobee(object):
         }
         log_msg_action = "resume program"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
-    def send_message(self, index: int, message: str = None) -> None:
+    def send_message(self, index: int, message: str | None = None) -> None:
         """Sends the first 500 characters of a message to the thermostat."""
         if message is None:
             message = "Hello from pyecobee!"
@@ -926,117 +918,102 @@ class Ecobee(object):
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "functions": [{"type": "sendMessage", "params": {"text": message[0:500]}}],
         }
         log_msg_action = "send message"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_dehumidifier_mode(self, index: int, dehumidifier_mode: str) -> None:
         """Sets the dehumidifier mode (on, off)."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"dehumidifierMode": dehumidifier_mode}},
         }
         log_msg_action = "set dehumidifier mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_dehumidifier_level(self, index: int, dehumidifier_level: int) -> None:
         """Sets the dehumidification set point in percentage."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"dehumidifierLevel": dehumidifier_level}}
         }
         log_msg_action = "set dehumidifier level"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_humidifier_mode(self, index: int, humidifier_mode: str) -> None:
         """Sets the humidifier mode (auto, off, manual)."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"humidifierMode": humidifier_mode}},
         }
         log_msg_action = "set humidifier mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
-    def set_humidity(self, index: int, humidity: str) -> None:
+    def set_humidity(self, index: int, humidity: str | int) -> None:
         """Sets target humidity level."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"humidity": str(humidity)}},
         }
         log_msg_action = "set humidity level"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_mic_mode(self, index: int, mic_enabled: bool) -> None:
         """Enables/Disables Alexa microphone (only for ecobee4)."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"audio": {"microphoneEnabled": mic_enabled}},
         }
         log_msg_action = "set mic mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_occupancy_modes(
-        self, index: int, auto_away: bool = None, follow_me: bool = None
+        self,
+        index: int,
+        auto_away: bool | None = None,
+        follow_me: bool | None = None,
     ) -> None:
         """Enables/Disables Smart Home/Away and Follow Me modes."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {
                 "settings": {"autoAway": auto_away, "followMeComfort": follow_me}
@@ -1044,159 +1021,137 @@ class Ecobee(object):
         }
         log_msg_action = "set occupancy modes"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_dst_mode(self, index: int, enable_dst: bool) -> None:
         """Enables/Disables daylight savings time."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"location": {"isDaylightSaving": enable_dst}},
         }
         log_msg_action = "set dst mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_vent_mode(self, index: int, vent_mode: str) -> None:
         """Sets the ventilator mode. Values: auto, minontime, on, off."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"vent": vent_mode}},
         }
         log_msg_action = "set vent mode"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_ventilator_min_on_time(self, index: int, ventilator_min_on_time: int) -> None:
         """Sets the minimum time in minutes the ventilator is configured to run."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"ventilatorMinOnTime": ventilator_min_on_time}},
         }
         log_msg_action = "set ventilator minimum on time"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_ventilator_min_on_time_home(self, index: int, ventilator_min_on_time_home: int) -> None:
         """Sets the number of minutes to run ventilator per hour when home."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"ventilatorMinOnTimeHome": ventilator_min_on_time_home}},
         }
         log_msg_action = "set ventilator minimum on time when home"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_ventilator_min_on_time_away(self, index: int, ventilator_min_on_time_away: int) -> None:
         """Sets the number of minutes to run ventilator per hour when away."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"ventilatorMinOnTimeAway": ventilator_min_on_time_away}},
         }
         log_msg_action = "set ventilator minimum on time when away"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def set_ventilator_timer(self, index: int, ventilator_on: bool) -> None:
         """Sets whether the ventilator timer is on or off."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"isVentilatorTimerOn": ventilator_on}},
         }
         log_msg_action = "set ventilator timer"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
-    def set_aux_cutover_threshold(self, index: int, threshold: int) -> None:
+    def set_aux_cutover_threshold(self, index: int, threshold: float) -> None:
         """Set the threshold for outdoor temp below which alt heat will be used."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"compressorProtectionMinTemp": int(threshold * 10)}},
         }
         log_msg_action = "set outdoor temp threshold for aux"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
-    def set_aux_maxtemp_threshold(self, index: int, threshold: int) -> None:
+    def set_aux_maxtemp_threshold(self, index: int, threshold: float) -> None:
         """Set the threshold for outdoor temp above which alt heat will not be used."""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {"settings": {"auxMaxOutdoorTemp": int(threshold * 10)}},
         }
         log_msg_action = "set max outdoor temp threshold for aux"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
-    
-    def update_climate_sensors(self, index: int, climate_name: str, sensor_names: Optional[list]=None, sensor_ids: Optional[list]=None) -> None:
+    def update_climate_sensors(
+        self,
+        index: int,
+        climate_name: str,
+        sensor_names: list[str] | None = None,
+        sensor_ids: list[str] | None = None,
+    ) -> None:
         """Get current climate program. Must provide either `sensor_names` or `ids`."""
         # Ensure only either `sensor_names` or `ids` was provided.
         if sensor_names is None and sensor_ids is None:
@@ -1204,15 +1159,17 @@ class Ecobee(object):
         if sensor_names and sensor_ids:
             raise ValueError("Either `sensor_names` or `ids` should be provided, not both.")
 
-        programs: dict = self.thermostats[index]["program"]
+        assert self.thermostats is not None
+        programs: dict[str, Any] = self.thermostats[index]["program"]
         # Remove currentClimateRef key.
         programs.pop("currentClimateRef", None)
 
+        climate_index: int | None = None
         for i, climate in enumerate(programs["climates"]):
             if climate["name"] == climate_name:
                 climate_index = i
         sensors = self.get_remote_sensors(index)
-        sensor_list = []
+        sensor_list: list[dict[str, str]] = []
 
         if sensor_ids:
             """Update climate sensors with sensor_ids list."""
@@ -1234,18 +1191,15 @@ class Ecobee(object):
         if len(sensor_list) == 0:
             raise InvalidSensorError("no sensor matching provided ids or names on thermostat")
 
-        try:
-            programs["climates"][climate_index]["sensors"] = sensor_list
-        except UnboundLocalError:
-            """This would occur if the climate_index was not assigned
-                because the climate name does not exist in the program climates."""
+        if climate_index is None:
             return
+        programs["climates"][climate_index]["sensors"] = sensor_list
 
         """Updates Climate"""
         body = {
             "selection": {
                 "selectionType": "thermostats",
-                "selectionMatch": self.thermostats[index]["identifier"],
+                "selectionMatch": self._get_thermostat_id(index),
             },
             "thermostat": {
                 "program": programs
@@ -1253,32 +1207,28 @@ class Ecobee(object):
         }
         log_msg_action = "upate climate sensors"
 
-        try:
-            self._request_with_refresh(
-                "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
-            )
-        except (ExpiredTokenError, InvalidTokenError) as err:
-            raise err
+        self._request_with_refresh(
+            "POST", ECOBEE_ENDPOINT_THERMOSTAT, log_msg_action, body=body
+        )
 
     def _request_with_refresh(
         self,
         method: str,
         endpoint: str,
         log_msg_action: str,
-        params: dict = None,
-        body: dict = None,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
         auth_request: bool = False,
-    ) -> Optional[str]:
+    ) -> dict[str, Any]:
         """
         Wrapper around _request, to refresh tokens if needed.
         If an ExpiredTokenError is seen call refresh_tokens and
         try one more time. Otherwise, send the results up
         """
-        response = None
         refreshed = False
-        for _ in range(0, 2):
+        while True:
             try:
-                response = self._request(
+                return self._request(
                     method, endpoint, log_msg_action, params, body, auth_request
                 )
             except ExpiredTokenError:
@@ -1287,29 +1237,20 @@ class Ecobee(object):
                     self.refresh_tokens()
                     refreshed = True
                     continue
-                else:
-                    # Send the exception up the stack otherwise
-                    raise
-            except InvalidTokenError:
                 raise
-
-            # Success, fall out of the loop
-            break
-
-        return response
 
     def _request(
         self,
         method: str,
         endpoint: str,
         log_msg_action: str,
-        params: dict = None,
-        body: dict = None,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
         auth_request: bool = False,
-    ) -> Optional[str]:
+    ) -> dict[str, Any]:
         """Makes a request to the ecobee API."""
         url = f"{ECOBEE_BASE_URL}/{endpoint}"
-        headers = dict()
+        headers: dict[str, str] = {}
 
         if not auth_request:
             url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{endpoint}"
@@ -1329,17 +1270,18 @@ class Ecobee(object):
             )
 
             try:
-                log_msg = response.json()
-            except:
+                log_msg: Any = response.json()
+            except ValueError:
                 log_msg = response.text
             _LOGGER.debug(
                 f"Request response: {response.status_code}: {log_msg}"
             )
 
             response.raise_for_status()
-            return response.json()
-        except HTTPError:
-            json_payload = {}
+            data: dict[str, Any] = response.json()
+            return data
+        except HTTPError as err:
+            json_payload: dict[str, Any] = {}
             try:
                 json_payload = response.json()
             except json.decoder.JSONDecodeError:
@@ -1352,45 +1294,53 @@ class Ecobee(object):
                 ):
                     raise InvalidTokenError(
                         "ecobee tokens invalid; re-authentication required"
-                    )
-                else:
-                    _LOGGER.error(
-                        f"Error requesting authorization from ecobee: "
-                        f"{response.status_code}: {json_payload}"
-                    )
-            elif response.status_code == 500:
+                    ) from err
+                msg = (
+                    f"Error requesting authorization from ecobee: "
+                    f"{response.status_code}: {json_payload}"
+                )
+                _LOGGER.error(msg)
+                raise EcobeeApiError(msg) from err
+            if response.status_code == 500:
                 code = json_payload.get("status", {}).get("code")
                 if code in [1, 16]:
                     raise InvalidTokenError(
                         "ecobee tokens invalid; re-authentication required"
-                    )
-                elif code == 14:
+                    ) from err
+                if code == 14:
                     raise ExpiredTokenError(
                         "ecobee access token expired; token refresh required"
-                    )
-                else:
-                    _LOGGER.error(
-                        f"Error from ecobee while attempting to {log_msg_action}: "
-                        f"{code}: {json_payload.get('status', {}).get('message', 'Unknown error')}"
-                    )
-            else:
-                _LOGGER.error(
+                    ) from err
+                msg = (
                     f"Error from ecobee while attempting to {log_msg_action}: "
-                    f"{response.status_code}: {json_payload}"
+                    f"{code}: {json_payload.get('status', {}).get('message', 'Unknown error')}"
                 )
-        except Timeout:
-            _LOGGER.error(
+                _LOGGER.error(msg)
+                raise EcobeeApiError(msg) from err
+            msg = (
+                f"Error from ecobee while attempting to {log_msg_action}: "
+                f"{response.status_code}: {json_payload}"
+            )
+            _LOGGER.error(msg)
+            raise EcobeeApiError(msg) from err
+        except Timeout as err:
+            msg = (
                 f"Connection to ecobee timed out while attempting to {log_msg_action}. "
                 f"Possible connectivity outage."
             )
-        except json.decoder.JSONDecodeError:
-            _LOGGER.error(
-                f"Error decoding response from ecobee while attempting to {log_msg_action}. "
+            _LOGGER.error(msg)
+            raise EcobeeConnectionError(msg) from err
+        except json.decoder.JSONDecodeError as err:
+            msg = (
+                f"Error decoding response from ecobee while attempting to {log_msg_action}."
             )
+            _LOGGER.error(msg)
+            raise EcobeeApiError(msg) from err
         except RequestException as err:
-            _LOGGER.error(
+            msg = (
                 f"Error connecting to ecobee while attempting to {log_msg_action}. "
                 f"Possible connectivity outage.\n"
                 f"{err}"
             )
-        return None
+            _LOGGER.error(msg)
+            raise EcobeeConnectionError(msg) from err

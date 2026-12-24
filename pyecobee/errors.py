@@ -1,8 +1,22 @@
 """Errors used in this library."""
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import MfaChallenge
+
 
 class EcobeeError(Exception):
     """Base class for all ecobee exceptions."""
+
+
+# Network / API errors
+class EcobeeConnectionError(EcobeeError):
+    """Raised when a network or timeout error occurs communicating with ecobee."""
+
+
+class EcobeeApiError(EcobeeError):
+    """Raised when the ecobee API returns an unexpected HTTP or payload error."""
 
 
 # Token / credential errors
@@ -34,9 +48,10 @@ class EcobeeAuthMfaRequiredError(EcobeeError):
     """
 
     @property
-    def challenge(self):
+    def challenge(self) -> "MfaChallenge":
         """Return the :class:`~pyecobee.MfaChallenge` carried by this error."""
-        return self.args[0]
+        challenge: MfaChallenge = self.args[0]
+        return challenge
 
 
 # Sensor errors

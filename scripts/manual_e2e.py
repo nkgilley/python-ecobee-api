@@ -20,6 +20,7 @@ from pyecobee import (
     EcobeeAuthFailedError,
     EcobeeAuthMfaRequiredError,
     EcobeeAuthUnknownError,
+    EcobeeError,
 )
 from pyecobee.const import ECOBEE_PASSWORD, ECOBEE_USERNAME
 
@@ -103,7 +104,25 @@ def main() -> int:
     if ecobee.refresh_token != old_refresh:
         print("  -> refresh_token was rotated by Auth0 (handled by library).")
 
-    print("\nAll three end-to-end gates pass. Library refactor validated.")
+    print("\n--- Step 3: read-only thermostat fetch (get_thermostats) ---")
+    try:
+        ok = ecobee.get_thermostats()
+    except EcobeeError as e:
+        print(f"  FAIL: get_thermostats raised {type(e).__name__}: {e}")
+        return 6
+
+    if not ok or ecobee.thermostats is None:
+        print("  FAIL: get_thermostats did not return any thermostat data.")
+        return 6
+
+    print(f"  -> fetched {len(ecobee.thermostats)} thermostat(s):")
+    for idx, thermostat in enumerate(ecobee.thermostats):
+        name = thermostat.get("name", "<unnamed>")
+        model = thermostat.get("modelNumber", "<unknown>")
+        connected = thermostat.get("runtime", {}).get("connected")
+        print(f"     [{idx}] {name} (model={model}, connected={connected})")
+
+    print("\nAll end-to-end gates pass. Library refactor validated.")
     return 0
 
 

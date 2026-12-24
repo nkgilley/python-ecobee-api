@@ -34,7 +34,7 @@ SOFTWARE.
 
 setup(
     name="python-ecobee-api",
-    version="0.4.4",
+    version="0.5.0",
     description="Python API for talking to Ecobee thermostats",
     url="https://github.com/nkgilley/python-ecobee-api",
     author="Nolan Gilley",
@@ -42,5 +42,6 @@ setup(
     license="MIT",
     install_requires=["requests>=2.25"],
     packages=["pyecobee"],
-    zip_safe=True,
+    package_data={"pyecobee": ["py.typed"]},
+    zip_safe=False,
 )

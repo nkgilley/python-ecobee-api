@@ -179,3 +179,22 @@ def test_update_climate_sensors_does_not_mutate_cache_on_failure(
     ]
 
 
+
+
+def test_set_fan_mode_keeps_hold_temp_decimals(
+    requests_mock: rm_module.Mocker,
+) -> None:
+    """set_fan_mode sends hold temperatures in tenths without dropping decimals."""
+    url = f"{ECOBEE_BASE_URL}/{ECOBEE_API_VERSION}/{ECOBEE_ENDPOINT_THERMOSTAT}"
+    requests_mock.post(url, json={"status": {"code": 0}})
+
+    ecobee = Ecobee(config={ECOBEE_ACCESS_TOKEN: "test-token"})
+    ecobee.thermostats = [{"identifier": "12345"}]
+
+    ecobee.set_fan_mode(
+        0, "on", "nextTransition", coolHoldTemp=74.5, heatHoldTemp=70.7
+    )
+
+    params = requests_mock.last_request.json()["functions"][0]["params"]
+    assert params["coolHoldTemp"] == 745
+    assert params["heatHoldTemp"] == 707

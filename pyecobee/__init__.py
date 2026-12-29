@@ -766,9 +766,9 @@ class Ecobee(object):
             if hold_type == "holdHours":
                 params["holdHours"] = int(optional_arg["holdHours"])
         if "coolHoldTemp" in optional_arg:
-            params["coolHoldTemp"] = int(optional_arg["coolHoldTemp"]) * 10
+            params["coolHoldTemp"] = round(float(optional_arg["coolHoldTemp"]) * 10)
         if "heatHoldTemp" in optional_arg:
-            params["heatHoldTemp"] = int(optional_arg["heatHoldTemp"]) * 10
+            params["heatHoldTemp"] = round(float(optional_arg["heatHoldTemp"]) * 10)
 
         log_msg_action = "set fan mode"
 
